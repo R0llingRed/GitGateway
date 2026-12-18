@@ -54,7 +54,16 @@ func main() {
 		log.Fatalf("failed to bind Management console %s: %v", cfg.AdminAddr, err)
 	}
 
-	proxyHandler := proxy.NewServer(caMgr, st, pipeline, cfg.MaxInspectBytes, cfg.UpstreamInsecureSkipVerify, proxyLn.Addr().String())
+	proxyHandler := proxy.NewServerWithOptions(proxy.Options{
+		CA:                     caMgr,
+		Store:                  st,
+		Pipeline:               pipeline,
+		MaxInspectBytes:        cfg.MaxInspectBytes,
+		UpstreamInsecure:       cfg.UpstreamInsecureSkipVerify,
+		ListenAddr:             proxyLn.Addr().String(),
+		TrustedProxyMode:       cfg.TrustedProxyMode,
+		UpstreamForbiddenCIDRs: cfg.UpstreamForbiddenCIDRs,
+	})
 	proxySrv := &http.Server{Handler: proxyHandler}
 
 	sshSrv, err := sshbastion.NewServer(cfg.CertsDir(), st, pipeline, cfg.MaxInspectBytes, cfg.UpstreamSSHFallbackKey)

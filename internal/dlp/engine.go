@@ -3,6 +3,7 @@ package dlp
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -273,7 +274,7 @@ func ClassifyDestination(
 	// 1. Check trusted internal hosts, passthrough hosts, and explicitly approved repos.
 	for _, w := range whitelists {
 		if w.EntryType == model.WhitelistInternalHost || w.EntryType == model.WhitelistPassthroughHost {
-			if matchHostOrHostPort(hostOnly, port, w.Value) {
+			if MatchHostOrHostPort(hostOnly, port, w.Value) {
 				return false, nil, nil
 			}
 		}
@@ -328,7 +329,7 @@ func ClassifyDestination(
 func isKnownSaaSHost(hostOnly, port string, whitelists []model.WhitelistEntry) bool {
 	for _, w := range whitelists {
 		if w.EntryType == model.WhitelistKnownSaaSHost {
-			if matchHostOrHostPort(hostOnly, port, w.Value) {
+			if MatchHostOrHostPort(hostOnly, port, w.Value) {
 				return true
 			}
 		}
@@ -336,7 +337,8 @@ func isKnownSaaSHost(hostOnly, port string, whitelists []model.WhitelistEntry) b
 	return false
 }
 
-func matchHostOrHostPort(hostOnly, port, pattern string) bool {
+// MatchHostOrHostPort checks a host (and optional :port in pattern) against a wildcard or exact host pattern.
+func MatchHostOrHostPort(hostOnly, port, pattern string) bool {
 	p := strings.ToLower(strings.TrimSpace(pattern))
 	if p == "" {
 		return false
@@ -349,8 +351,8 @@ func matchHostOrHostPort(hostOnly, port, pattern string) bool {
 
 // MatchHostPattern checks wildcard patterns such as *.corp.internal or exact host matches.
 func MatchHostPattern(host, pattern string) bool {
-	h := strings.ToLower(stripPort(host))
-	p := strings.ToLower(stripPort(strings.TrimSpace(pattern)))
+	h := normalizeHost(stripPort(host))
+	p := normalizeHost(stripPort(strings.TrimSpace(pattern)))
 	if p == "" {
 		return false
 	}
@@ -362,38 +364,169 @@ func MatchHostPattern(host, pattern string) bool {
 }
 
 func isApprovedRepo(host, repoPath, targetURL string, whitelists []model.WhitelistEntry) bool {
-	h := strings.ToLower(stripPort(host))
-	rp := strings.ToLower(strings.TrimPrefix(repoPath, "/"))
-	norm := h + "/" + rp
-	normNoGit := strings.TrimSuffix(norm, ".git")
-	urlLower := strings.ToLower(targetURL)
+	req := parseRepoIdentity(host, repoPath, targetURL)
+	if req.host == "" {
+		return false
+	}
 
 	for _, w := range whitelists {
-		if w.EntryType != model.WhitelistApprovedRepo && w.EntryType != model.WhitelistInternalHost {
-			continue
-		}
-		val := strings.ToLower(strings.TrimSpace(w.Value))
-		val = strings.TrimPrefix(val, "https://")
-		val = strings.TrimPrefix(val, "http://")
-		val = strings.TrimPrefix(val, "ssh://")
-		valNoGit := strings.TrimSuffix(val, ".git")
-
-		if w.EntryType == model.WhitelistInternalHost && MatchHostPattern(h, val) {
-			return true
-		}
-		if w.EntryType == model.WhitelistApprovedRepo {
-			if valNoGit == normNoGit || strings.Contains(urlLower, valNoGit) {
+		switch w.EntryType {
+		case model.WhitelistInternalHost:
+			if MatchHostOrHostPort(req.host, req.rawPort, w.Value) {
 				return true
 			}
-			if strings.HasSuffix(val, "/*") {
-				prefix := strings.TrimSuffix(val, "*")
-				if strings.HasPrefix(norm, prefix) {
+		case model.WhitelistApprovedRepo:
+			pat, ok := parseApprovedRepoPattern(w.Value, req.scheme)
+			if !ok {
+				continue
+			}
+			if pat.host != req.host || pat.port != req.port {
+				continue
+			}
+			if pat.wildcardPrefix != "" {
+				if strings.HasPrefix(req.path, pat.wildcardPrefix) && len(req.path) > len(pat.wildcardPrefix) {
 					return true
 				}
+				continue
+			}
+			if pat.path == req.path {
+				return true
 			}
 		}
 	}
 	return false
+}
+
+type repoIdentity struct {
+	scheme  string
+	host    string
+	port    string // normalized (default port for scheme becomes "")
+	rawPort string // unnormalized port if present
+	path    string // normalized: no leading/trailing '/', no trailing '.git', case-preserved
+}
+
+type approvedRepoPattern struct {
+	host           string
+	port           string
+	path           string
+	wildcardPrefix string // non-empty when pattern ends with "/*" (e.g. "org/")
+}
+
+func parseRepoIdentity(host, repoPath, targetURL string) repoIdentity {
+	var scheme, hp, p string
+	if targetURL != "" {
+		if u, err := url.Parse(targetURL); err == nil && u.Host != "" {
+			scheme = strings.ToLower(u.Scheme)
+			hp = u.Host
+			p = u.Path
+		}
+	}
+	if hp == "" {
+		hp = host
+	}
+	if strings.TrimSpace(repoPath) != "" {
+		p = repoPath
+	}
+
+	h, rawPort := splitHostAndPort(hp)
+	return repoIdentity{
+		scheme:  scheme,
+		host:    normalizeHost(h),
+		port:    normalizeRepoPort(scheme, rawPort),
+		rawPort: rawPort,
+		path:    normalizeRepoPath(p),
+	}
+}
+
+func parseApprovedRepoPattern(raw, reqScheme string) (approvedRepoPattern, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return approvedRepoPattern{}, false
+	}
+
+	scheme := ""
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{"https://", "http://", "ssh://"} {
+		if strings.HasPrefix(lower, prefix) {
+			scheme = strings.TrimSuffix(prefix, "://")
+			break
+		}
+	}
+	toParse := s
+	if scheme == "" {
+		toParse = "https://" + s
+	}
+	u, err := url.Parse(toParse)
+	if err != nil || u.Host == "" {
+		return approvedRepoPattern{}, false
+	}
+
+	h, port := splitHostAndPort(u.Host)
+	normHost := normalizeHost(h)
+	portScheme := scheme
+	if portScheme == "" {
+		portScheme = reqScheme
+	}
+	normPort := normalizeRepoPort(portScheme, port)
+
+	normPath := normalizeRepoPath(u.Path)
+	if normHost == "" || normPath == "" {
+		return approvedRepoPattern{}, false
+	}
+
+	pat := approvedRepoPattern{
+		host: normHost,
+		port: normPort,
+		path: normPath,
+	}
+	if strings.HasSuffix(normPath, "/*") {
+		pat.wildcardPrefix = strings.TrimSuffix(normPath, "*")
+	}
+	return pat, true
+}
+
+func splitHostAndPort(hp string) (string, string) {
+	hp = strings.TrimSpace(hp)
+	if h, p, err := net.SplitHostPort(hp); err == nil {
+		return h, p
+	}
+	return strings.Trim(hp, "[]"), ""
+}
+
+func normalizeHost(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	h = strings.Trim(h, "[]")
+	return strings.TrimSuffix(h, ".")
+}
+
+func normalizeRepoPort(scheme, port string) string {
+	port = strings.TrimSpace(port)
+	if port == "" {
+		return ""
+	}
+	switch strings.ToLower(scheme) {
+	case "https":
+		if port == "443" {
+			return ""
+		}
+	case "http":
+		if port == "80" {
+			return ""
+		}
+	case "ssh":
+		if port == "22" {
+			return ""
+		}
+	}
+	return port
+}
+
+func normalizeRepoPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.TrimPrefix(p, "/")
+	p = strings.TrimSuffix(p, "/")
+	p = strings.TrimSuffix(p, ".git")
+	return strings.TrimSuffix(p, "/")
 }
 
 func matchEmailDomain(email string, domains []string) string {

@@ -105,12 +105,16 @@ func (p *Pipeline) RecordGitPush(in PushInput) {
 	}
 
 	if in.Truncated {
+		truncEvidence := fmt.Sprintf("推送包超过单次内存解包上限 (%d bytes)，已放行并仅按截断前内容留证", len(in.RawPayload))
+		if in.Blocked || strings.EqualFold(in.UpstreamStatus, "BLOCKED") {
+			truncEvidence = fmt.Sprintf("推送包超过单次内存解包上限 (%d bytes)，已阻断并仅按截断前内容留证", len(in.RawPayload))
+		}
 		eval.Findings = append(eval.Findings, model.Finding{
 			RuleName: "大体积推送审计缓冲区截断",
 			Category: model.CatAnomaly,
 			Severity: model.RiskLow,
 			Target:   in.TargetURL,
-			Evidence: fmt.Sprintf("推送包超过单次内存解包上限 (%d bytes)，已放行并记录摘要", len(in.RawPayload)),
+			Evidence: truncEvidence,
 		})
 	}
 	if parseErr != nil {
@@ -241,6 +245,11 @@ func (p *Pipeline) RecordLFSUpload(protocol, clientIP, deviceID, employee, remot
 
 // RecordAnomaly records a protocol evasion event such as SSH-over-443.
 func (p *Pipeline) RecordAnomaly(protocol, action, clientIP, deviceID, employee, targetHost, title, evidence, severity string) {
+	p.RecordAnomalyWithStatus(protocol, action, clientIP, deviceID, employee, targetHost, title, evidence, severity, false, "passthrough")
+}
+
+// RecordAnomalyWithStatus records a protocol evasion event with explicit block and upstream status metadata.
+func (p *Pipeline) RecordAnomalyWithStatus(protocol, action, clientIP, deviceID, employee, targetHost, title, evidence, severity string, blocked bool, upstreamStatus string) {
 	now := time.Now().UTC()
 	findings := []model.Finding{
 		{
@@ -251,6 +260,13 @@ func (p *Pipeline) RecordAnomaly(protocol, action, clientIP, deviceID, employee,
 			Evidence: evidence,
 		},
 	}
+	if upstreamStatus == "" {
+		if blocked {
+			upstreamStatus = "BLOCKED"
+		} else {
+			upstreamStatus = "passthrough"
+		}
+	}
 	ev := &model.PushAuditEvent{
 		CreatedAt:      now,
 		Protocol:       protocol,
@@ -260,7 +276,8 @@ func (p *Pipeline) RecordAnomaly(protocol, action, clientIP, deviceID, employee,
 		TargetHost:     targetHost,
 		TargetURL:      targetHost,
 		Action:         action,
-		UpstreamStatus: "passthrough",
+		UpstreamStatus: upstreamStatus,
+		Blocked:        blocked,
 		RiskLevel:      severity,
 		RiskScore:      dlp.SeverityRank(severity) * 25,
 		Summary:        title + ": " + evidence,

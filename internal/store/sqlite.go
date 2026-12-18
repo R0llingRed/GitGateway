@@ -721,7 +721,9 @@ func (s *Store) GetSelfHostedGuardSettings() (model.SelfHostedGuardSettings, err
 	if err != nil {
 		return cfg, err
 	}
-	_ = json.Unmarshal([]byte(raw), &cfg)
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return cfg, fmt.Errorf("decode self-hosted guard settings: %w", err)
+	}
 	if cfg.Action == "" {
 		cfg.Action = model.ActionBlock
 	}

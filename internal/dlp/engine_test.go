@@ -102,3 +102,84 @@ func TestClassifyDestinationSelfHostedGuard(t *testing.T) {
 		t.Fatalf("expected internal host to bypass self-hosted blocking")
 	}
 }
+
+func TestApprovedRepoExactAndWildcardMatching(t *testing.T) {
+	guard := model.SelfHostedGuardSettings{
+		Enabled:             true,
+		Action:              model.ActionBlock,
+		BlockBareIP:         true,
+		BlockCustomSSHPort:  true,
+		BlockCustomHTTPPort: true,
+		BlockUnknownDomain:  true,
+	}
+	wls := []model.WhitelistEntry{
+		{EntryType: model.WhitelistApprovedRepo, Value: "https://git.example.com:8443/TeamA/core-sdk.git"},
+		{EntryType: model.WhitelistApprovedRepo, Value: "git.wild.example/oss-org/*"},
+		{EntryType: model.WhitelistApprovedRepo, Value: "git.case.example/Org/Repo"},
+	}
+
+	// 1. Exact match with trailing root dot and normalized default/non-default port.
+	if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.example.com.:8443", "8443", "/TeamA/core-sdk.git", "https://git.example.com:8443/TeamA/core-sdk.git", guard, wls); blk {
+		t.Fatalf("expected exact repo with matching non-default port 8443 to be allowed")
+	}
+	// 2. Non-default port mismatch must NOT match.
+	if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.example.com:443", "443", "/TeamA/core-sdk.git", "https://git.example.com/TeamA/core-sdk.git", guard, wls); !blk {
+		t.Fatalf("expected port mismatch (443 vs 8443) to be blocked")
+	}
+	// 3. Substring bypass attempt (query/path containing approved repo substring) must NOT match.
+	if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "evil.example", "443", "/attacker/git.example.com/TeamA/core-sdk", "https://evil.example/attacker/git.example.com/TeamA/core-sdk", guard, wls); !blk {
+		t.Fatalf("expected substring bypass repo to be blocked")
+	}
+	if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.example.com:8443", "8443", "/TeamA/core-sdk-fork.git", "https://git.example.com:8443/TeamA/core-sdk-fork.git", guard, wls); !blk {
+		t.Fatalf("expected prefix-similar repo core-sdk-fork to be blocked")
+	}
+	// 4. Case-sensitive repo path must NOT merge Org/Repo and org/repo.
+	if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.case.example:443", "443", "/Org/Repo.git", "https://git.case.example/Org/Repo.git", guard, wls); blk {
+		t.Fatalf("expected exact case match Org/Repo to be allowed")
+	}
+	if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.case.example:443", "443", "/org/repo.git", "https://git.case.example/org/repo.git", guard, wls); !blk {
+		t.Fatalf("expected case mismatch org/repo vs Org/Repo to be blocked")
+	}
+	// 5. Explicit org/* wildcard matches only path segments under oss-org/.
+	if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.wild.example:443", "443", "/oss-org/tool.git", "https://git.wild.example/oss-org/tool.git", guard, wls); blk {
+		t.Fatalf("expected org/* wildcard to match oss-org/tool")
+	}
+	if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.wild.example:443", "443", "/oss-org-evil/tool.git", "https://git.wild.example/oss-org-evil/tool.git", guard, wls); !blk {
+		t.Fatalf("expected org/* wildcard NOT to match oss-org-evil/tool")
+	}
+	if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.wild.example:443", "443", "/oss-org", "https://git.wild.example/oss-org", guard, wls); !blk {
+		t.Fatalf("expected org/* wildcard NOT to match bare /oss-org without repo segment")
+	}
+}
+
+func TestApprovedRepoDefaultPortNormalizationWithoutScheme(t *testing.T) {
+	guard := model.SelfHostedGuardSettings{
+		Enabled:             true,
+		Action:              model.ActionBlock,
+		BlockBareIP:         true,
+		BlockCustomSSHPort:  true,
+		BlockCustomHTTPPort: true,
+		BlockUnknownDomain:  true,
+	}
+
+	// All three variants must be equivalent for HTTPS requests on default port 443.
+	for _, val := range []string{
+		"git.example/Team/Repo",
+		"git.example:443/Team/Repo",
+		"https://git.example:443/Team/Repo",
+	} {
+		wls := []model.WhitelistEntry{{EntryType: model.WhitelistApprovedRepo, Value: val}}
+		if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.example:443", "443", "/Team/Repo.git", "https://git.example/Team/Repo.git", guard, wls); blk {
+			t.Fatalf("expected %q to allow HTTPS request to default port 443", val)
+		}
+		if blk, _, _ := ClassifyDestination(model.ProtocolHTTPS, "https", "git.example:8443", "8443", "/Team/Repo.git", "https://git.example:8443/Team/Repo.git", guard, wls); !blk {
+			t.Fatalf("expected %q NOT to allow HTTPS request to non-default port 8443", val)
+		}
+	}
+
+	// Schemeless :443 must NOT falsely match SSH default port 22.
+	sshWL := []model.WhitelistEntry{{EntryType: model.WhitelistApprovedRepo, Value: "git.example:443/Team/Repo"}}
+	if blk, _, _ := ClassifyDestination(model.ProtocolSSH, "ssh", "git.example:22", "22", "/Team/Repo.git", "ssh://git@git.example/Team/Repo.git", guard, sshWL); !blk {
+		t.Fatalf("expected git.example:443/Team/Repo NOT to allow SSH on port 22")
+	}
+}
