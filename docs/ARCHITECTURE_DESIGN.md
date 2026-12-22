@@ -109,7 +109,7 @@ sequenceDiagram
 3. **`cmd/gitgw-agent`（终端守护服务）**：
    - 定时从网关同步合并版 `ca-bundle.crt`；
    - 持续巡检并自动修复被员工手动改坏的 Git 配置文件；
-   - 轮询系统进程列表，若发现未通过 `gitgw-ssh` / 网关代理而直接向任意自定义端口发起的 `git-receive-pack` / `git-remote-http` 推送进程，支持实时终止（`KillUnproxiedPush`）并向控制台上报 `CRITICAL` 绕过告警；
+   - 轮询系统进程列表，若发现未通过 `gitgw-ssh` / 网关代理而直接发起的 `ssh ... git-receive-pack` 推送进程，支持实时终止（`KillUnproxiedPush`）并向控制台上报 `CRITICAL` 绕过告警；
    - 定期发送设备心跳，控制台可实时查看研发终端在线率与篡改统计。
 
 ### 4.2 生产态内核级加固蓝图（应对高对抗场景）
@@ -125,3 +125,13 @@ sequenceDiagram
 - **分级响应**：
   - **已知公共平台（`KNOWN_SAAS_HOST`）或已报备开源仓库（`APPROVED_REPO`）**：默认**透明审计（`AUDIT`）**，仅在命中内部仓库 Commit 指纹、企业邮箱或高危凭据时触发告警与 Webhook 通知；
   - **个人自建 GitLab / 裸 IP / 自定义非标端口 / 未知外部域名（`SelfHostedGuard`）**：默认启用 **蜜罐阻断（`BLOCK`）**，在控制台可随时按需切换开关与子项策略（裸 IP、非标 SSH 端口、非标 HTTP/HTTPS 端口、未知域名）。
+
+---
+
+## 6. 扩展部署模式与相关文档
+
+除上述 Tier-B 终端协同架构外，本仓库已支持 **Shadowsocks 出口联动模式**（`shadowsocks-python/` + `--trusted-proxy-mode`），相关设计、部署与运维文档如下：
+- [SHADOWSOCKS_GITGATEWAY_INTEGRATION.md](SHADOWSOCKS_GITGATEWAY_INTEGRATION.md)：Shadowsocks 出口分流规则、可信代理校验与异常处理边界；
+- [LINUX_DEPLOYMENT_AND_PILOT.md](LINUX_DEPLOYMENT_AND_PILOT.md)：Ubuntu 24.04 同机部署、灰度试点与回退操作手册；
+- [OPERATION_GUIDE.md](OPERATION_GUIDE.md)：SecOps 可视化看板使用指南、参数参考与终端接入说明；
+- [ENTERPRISE_ARCHITECTURE.md](ENTERPRISE_ARCHITECTURE.md)：千人规模容量估算、代码审计限制与演进方案。

@@ -82,7 +82,7 @@ sudo -i
 
 ```bash
 apt-get update
-apt-get install -y python3 openssl ca-certificates curl jq sqlite3
+apt-get install -y python3 openssl ca-certificates curl jq sqlite3 iproute2
 for u in gitgw sslink; do
   id "$u" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$u"
 done
@@ -135,6 +135,7 @@ After=network-online.target
 
 [Service]
 User=gitgw
+LimitNOFILE=65536
 WorkingDirectory=/opt/gitgw
 UMask=0077
 ExecStart=/opt/gitgw/gitgw --trusted-proxy-mode --proxy-addr 127.0.0.1:8080 --admin-addr 127.0.0.1:9090 --ssh-addr 127.0.0.1:2222 --data-dir /var/lib/gitgw --web-dist /opt/gitgw/web/dist --corp-domains example.com
@@ -152,6 +153,7 @@ After=network-online.target gitgw.service
 
 [Service]
 User=sslink
+LimitNOFILE=65536
 WorkingDirectory=/opt/gitgw/shadowsocks-python
 ExecStart=/usr/bin/python3 -B -u /opt/gitgw/shadowsocks-python/shadowsocks/server.py -c /etc/sslink/config.json
 Restart=on-failure
@@ -295,7 +297,7 @@ curl -fsS 'http://127.0.0.1:19090/api/v1/audits?protocol=HTTPS&limit=20' |
 ```bash
 systemctl status gitgw sslink --no-pager
 journalctl -u gitgw -u sslink --since '15 min ago' --no-pager | tail -80
-ps -eo pid,rss,pcpu,args | grep -E 'gitgw/gitgw|shadowsocks/server.py'
+ps -eo pid,rss,pcpu,args | grep -E 'opt/gitgw/(.*/)?gitgw\b|shadowsocks/server.py'
 ss -s
 df -h /var/lib/gitgw
 ```

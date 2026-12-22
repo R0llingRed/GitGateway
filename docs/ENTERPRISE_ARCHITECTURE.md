@@ -1,6 +1,6 @@
 # GitGateway 千人规模架构升级方案
 
-2026-12-18 · 基于当前工作区（含未提交的 Shadowsocks 联动改造）。本文区分现状、实测与建议，安装步骤见[同机部署手册](LINUX_DEPLOYMENT_AND_PILOT.md)。
+2026-12-18 · 基于当前工作区（含已合入的 Shadowsocks 联动改造）。本文区分现状、实测与建议，安装步骤见[同机部署手册](LINUX_DEPLOYMENT_AND_PILOT.md)。
 
 ## 1. 结论与优先顺序
 

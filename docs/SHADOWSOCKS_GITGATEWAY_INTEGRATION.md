@@ -1,8 +1,8 @@
 # Shadowsocks 与 GitGateway 联动改造方案
 
-设计稿 · 2026-12-18 · GitGateway 基线 `a59082f` · Shadowsocks 源码基线 `shadowsocks3.0-python.zip` 中的 `shadowsocks-master/shadowsocks/`
+已实现并合入本仓库 · `shadowsocks-python/shadowsocks/` 与 GitGateway 联动加固（可信代理模式、目标一致性校验、仓库匹配修正与 Linux 部署/验证脚本）。
 
-本文补充[现有架构设计](ARCHITECTURE_DESIGN.md)，只定义受控 Shadowsocks 出口的增量改造。下文的联动配置、可信身份处理和异常处置均为拟议行为，当前版本尚未实现。本文不改变现有终端部署方式。
+本文补充[现有架构设计](ARCHITECTURE_DESIGN.md)，定义受控 Shadowsocks 出口的增量改造与边界。本文不改变现有 Tier-B 终端部署方式；生产同机安装、灰度与回退操作见[Linux 同机部署与灰度试点手册](LINUX_DEPLOYMENT_AND_PILOT.md)。
 
 ## 1. 设计结论
 
@@ -55,12 +55,20 @@ flowchart LR
     "10002": "lisi"
   },
   "gitgateway": {
+    "enabled": true,
     "proxy": "127.0.0.1:8080",
+    "node_id": "ss-hk-01",
     "https_hosts": ["github.com", "gitlab.com", "gitee.com", "bitbucket.org", "codeberg.org"],
-    "ssh_targets": ["github.com:22", "ssh.github.com:443", "gitlab.com:22", "altssh.gitlab.com:443", "gitee.com:22", "bitbucket.org:22"]
+    "ssh_targets": ["github.com:22", "ssh.github.com:443", "gitlab.com:22", "altssh.gitlab.com:443", "gitee.com:22", "bitbucket.org:22"],
+    "enabled_ports": [10001]
   }
 }
 ```
+
+[shell.py](../shadowsocks-python/shadowsocks/shell.py) 中的 `parse_gitgateway_config` 还会校验并支持以下可选字段：
+- `enabled`：布尔开关，默认 `true`；设为 `false` 时关闭联动并沿用原 SS 转发路径。
+- `node_id`：节点标识，默认 `ss-node`，要求为无空格、无 `/` 的可见 ASCII，用于构造请求头 `X-GitGW-Device: <node_id>/<port>`。
+- `enabled_ports`：按端口灰度的整数/数字字符串列表；设为 `[]` 表示所有端口退出联动，**缺省或为 `null` 时表示所有端口均参与联动**。
 
 配置只选实际使用的平台。SS 的列表决定流量送到哪里，GitGateway 的白名单决定如何处置。两者独立，新增分流域名不得自动获得放行权限。例如 `gist.github.com` 不在当前默认公共平台种子中，纳入分流前应核对实际数据库策略。试点先用一个平台和一个测试账号。
 
@@ -123,7 +131,7 @@ X-GitGW-Client-IP: 192.0.2.10
 
 ### 5.2 复用既有策略，修复错误分类
 
-1. [engine.go](../internal/dlp/engine.go) 的 `isApprovedRepo` 删除 URL 子串匹配。解析配置中的主机和仓库路径，规范化起始斜杠、末尾 `.git` 和默认端口。精确规则按完整仓库比较，仅显式 `组织/*` 允许按路径段匹配。保留有意义的非默认端口，避免误合并大小写敏感的仓库路径。上线前检查现有白名单中依赖宽松匹配的条目。
+1. [engine.go](../internal/dlp/engine.go) 的 `isApprovedRepo` 删除 URL 子串匹配。解析配置中的主机和仓库路径，规范化起始斜杠、末尾 `.git` 和默认端口。精确规则按完整仓库比较，仅显式 `组织/*` 允许按路径段匹配。保留有意义的非默认端口，避免误合并大小写敏感的仓库路径（注：`internal/dlp/engine.go` 匹配时保留路径大小写，但 [sqlite.go](../internal/store/sqlite.go) 的 `CreateWhitelist` 当前入库时会统一执行 `strings.ToLower`，通过控制台/API 录入含大写字母的 `APPROVED_REPO` 路径时需留意该差异）。上线前检查现有白名单中依赖宽松匹配的条目。
 2. 保留 [sqlite.go](../internal/store/sqlite.go) 当前已知平台和私服保护默认值。实际行为以运行库为准。检查 `INTERNAL_HOST` 和 `PASSTHROUGH_HOST` 与拟审计域名的重叠，现有透传（含带端口规则的精确匹配）优先于 MITM，命中的透传目标不会产生 Git 内容审计。冲突时先修正试点配置，不能把透传记录成审计成功。
 3. 已知平台正常推送沿用异步 DLP。显式批准仓库和私服判断复用 `ClassifyDestination`。只有私服保护已开启、匹配对应条件且动作为阻断时，才执行现有阻断流程。无需移除 GitHub 的默认分类或额外开发仓库审批。
 4. LFS 复用现有 batch 和对象路径处理。batch 中的数量与字节数来自上传声明，不代表所有对象已成功传输。跳转到独立存储域名的请求不保证覆盖。
@@ -162,7 +170,10 @@ CONNECT 返回 200 只表示代理已接收隧道。后续证书、策略、转�
 | 大包、增量对象和 LFS | 截断与解析状态符合实际，阻断记录不显示已放行，LFS 声明量与实际上传结果分开解释 |
 | 客户端仅提交 IP、未配置的目标 | 验证实际走原路径，记录为覆盖边界，不计作已审计 |
 
-GitGateway 现有回归命令为 `go test ./...`。优先扩展[现有端到端测试](../internal/e2e/gateway_e2e_test.go)和相关单元测试。Go 测试不能代替包含 SS 客户端、服务端及网关的联调。
+验证入口已落地，可按需运行：
+- Go 单元测试与联动端到端测试：`go test -count=1 -v -race ./...`（含[既有端到端测试](../internal/e2e/gateway_e2e_test.go)与[Shadowsocks 联动端到端测试](../internal/e2e/ss_linkage_e2e_test.go)）。
+- Shadowsocks-Python 联动单测与联调：`PYTHONPATH=shadowsocks-python python3 -m unittest discover -s shadowsocks-python/tests -p 'test_gitgateway*.py' -v`（见[test_gitgateway_integration.py](../shadowsocks-python/tests/test_gitgateway_integration.py)）。
+- Ubuntu 24.04 Docker 容器回归：`bash scripts/verify_linux_docker.sh`（见[verify_linux_docker.sh](../scripts/verify_linux_docker.sh)）。
 
 ## 7. 试点回退与后续范围
 
